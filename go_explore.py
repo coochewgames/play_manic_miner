@@ -30,7 +30,10 @@ FRAMES = 3
 # benchmarked as configurations of one file (see bench.py). Set from the
 # command line in main(); the defaults are the current behaviour.
 OPT = dict(selection="path", eugene=True, frame_cells="near", tally_wait=True,
-           sweep=True, barren=True)
+           sweep=True, barren=True, switches=True, wall_arcs=False)
+# switches (and, with them, walls blocking jump arcs) only act in caverns that
+# have switches: needed for Return of the Alien Kong Beast (2/3 solved vs 0/3),
+# no measured gain elsewhere, so other caverns keep their benchmarked guidance.
 # One move from a goal, try these (pause steps, action, hold steps) in turn
 # before falling back to random actions: precise last moves (Processing
 # Plant's edge jump) got too few random tries to find the right one.
@@ -134,11 +137,16 @@ def read_state(c, root_layout):
     b = c.read_bytes(LEVEL, LIVES - LEVEL + 1)
     level = b[0]
     n_items = next(i for i in range(6) if i == 5 or items[i * 5] == 0xFF)
-    cell = (level, x, y, mask) + extra_cell(c, level, mask, n_items, x, y, items)
+    cell = (level, x, y, mask)
+    swm = 0
+    if SWITCHES["cells"]:
+        swm = switch_mask(c)
+        cell += (swm,)
+    cell += extra_cell(c, level, mask, n_items, x, y, items)
     if (mask == (1 << n_items) - 1
             and (OPT["frame_cells"] == "on"
-                 or (OPT["frame_cells"] == "near" and "g" in GUIDE
-                     and GUIDE["g"].portal_dist(x, y) <= NEAR_PORTAL))):
+                 or (OPT["frame_cells"] == "near" and "for" in GUIDE
+                     and GUIDE["for"](swm).portal_dist(x, y) <= NEAR_PORTAL))):
         # All items held: the last move into the portal can need an exact
         # take-off (Processing Plant: a right jump from the platform edge on
         # Willy's last animation frame), so keep his frame and facing apart.
@@ -237,11 +245,15 @@ class Viewer:
 PORTAL = 0x80B0            # portal position in the 0x5C00 attribute buffer
 CAVERN_BUF, TILE_DEFS = 0x7E00, 0x220   # cavern data (0x7E00 here; items 0x8075 = +0x275); 8 tile records x 9 bytes
 CONVEYOR_DIR = 0x806F      # 0 = belt carries Willy left, 1 = right (verified)
+SWITCH_RANK = 10           # added to a switch's distance when it is the goal
 UNREACHABLE = 60           # path distance used when the graph finds no route
-# Measured: a jump from a floor raises Willy exactly 3 rows (pathfinder.py's
-# default allows 4, which made keys out of reach look one jump away) and can
-# carry him 4 columns (Processing Plant's edge jump into the portal).
-JUMPS = [(dx, dy) for dy in (1, 2, 3) for dx in range(-4, 5)]
+# Measured: a jump lifts Willy about 2.5 rows. His head reaches 3 rows up
+# (touching items and portals: Processing Plant's exit, Eugene's item 2) but
+# he can only land on floor up to 2 rows higher (Solar Power Generator's
+# top-left platform can't be reached from the ledge 3 rows below). A jump
+# can carry him 4 columns.
+JUMPS = [(dx, dy) for dy in (1, 2) for dx in range(-4, 5)]
+TOUCH_RISE = 3
 
 
 class Guide:
@@ -251,7 +263,7 @@ class Guide:
     top-left cell (x, y) of his 2x2 sprite. Distances are approximate and only
     steer the search; Go-Explore still finds the real moves."""
 
-    def __init__(self, c, items, n, portal):
+    def __init__(self, c, items, n, portal, switches=()):
         layout = np.frombuffer(c.read_bytes(LAYOUT, 512), dtype=np.uint8).reshape(16, 32)
         tiles = c.read_bytes(CAVERN_BUF + TILE_DEFS, 8 * 9)
         attr = [tiles[i * 9] for i in range(8)]
@@ -276,6 +288,38 @@ class Guide:
         for a, outs in build_movement_graph(firm, nasty, conveyor, JUMPS, belt, False).items():
             merged = graph.setdefault(a, [])
             merged.extend(b for b in outs if b not in merged)
+        # A jump arc can't pass through a wall. Model it as a straight rise in
+        # Willy's own two columns, then sideways travel along the landing rows
+        # (in the game a jump blocked by a wall keeps rising and moves across
+        # once clear, e.g. through the gap a Kong Beast switch opens).
+        wall = np.isin(layout, [attr[3]])
+
+        def clear(x, y, x2, y2):
+            rise = wall[max(0, y2 - 1):y, x:x + 2]
+            across = wall[max(0, y2 - 1):y2 + 1, min(x, x2):max(x, x2) + 2]
+            return not rise.any() and not across.any()
+        for (x, y), outs in graph.items() if OPT["wall_arcs"] or switches else ():
+            graph[(x, y)] = [(x2, y2) for (x2, y2) in outs
+                             if (y2 >= y and abs(x2 - x) <= 1) or clear(x, y, x2, y2)]
+        # The top of a jump, TOUCH_RISE rows up: a mid-air node ("air", x, y)
+        # that touches what is there and can only fall, never stand.
+        free = (solid == 0) & (nasty == 0)
+        for (x, y) in list(graph):
+            if y + 1 < 16 and not solid[y + 1, x]:
+                continue                                  # jumps start from floor
+            on_belt = y + 1 < 16 and conveyor[y + 1, x]
+            for dx in range(-4, 5):
+                x2, y2 = x + dx, y - TOUCH_RISE
+                if not (0 <= x2 < 32 and y2 >= 0 and free[y2, x2]):
+                    continue
+                if on_belt and dx * belt < 0:
+                    continue
+                if (OPT["wall_arcs"] or switches) and not clear(x, y, x2, y2):
+                    continue
+                apex = ("air", x2, y2)
+                graph[(x, y)].append(apex)
+                below = (x2, y2 + 1)
+                graph[apex] = [below] if below in graph else []
         self.reverse = {}
         for a, outs in graph.items():
             for b in outs:
@@ -290,10 +334,15 @@ class Guide:
                 [(fx, fy) for fx in (ix - 1, ix) for fy in (iy, iy + 1)]))
         py, px = portal
         self.portal_field = self._field([(px, py + 1)])   # Willy's cell == portal
+        self.switch_fields = [self._field([(fx, fy) for fx in (sx - 1, sx)
+                                           for fy in (sy, sy + 1)])
+                              for sy, sx in switches]
 
     def _field(self, targets):
-        """Multi-source BFS backwards from the targets: steps to reach one."""
+        """Multi-source BFS backwards from the targets: steps to reach one.
+        A target is reached standing or at the top of a jump ("air" node)."""
         dist = {t: 0 for t in targets if t in self.graph}
+        dist.update({("air",) + t: 0 for t in targets if ("air",) + t in self.graph})
         q = deque(dist)
         while q:
             cur = q.popleft()
@@ -303,17 +352,51 @@ class Guide:
                     q.append(prev)
         return dist
 
-    def goal_dist(self, x, y, mask, n):
+    def goal_dist(self, x, y, mask, n, swm=0):
         feet = (x, y + 1)
         missing = [f for i, f in enumerate(self.item_fields) if not mask >> i & 1]
         fields = missing or [self.portal_field]
-        return min(f.get(feet, UNREACHABLE) for f in fields)
+        d = min(f.get(feet, UNREACHABLE) for f in fields)
+        if d >= UNREACHABLE:
+            # Nothing left is reachable in this layout: head for a switch not
+            # yet thrown (it may open the way), ranked behind real goals.
+            sw = [f.get(feet, UNREACHABLE) for i, f in enumerate(self.switch_fields)
+                  if not swm >> i & 1]
+            if sw and min(sw) < UNREACHABLE:
+                d = min(UNREACHABLE - 1, SWITCH_RANK + min(sw))
+        return d
 
     def portal_dist(self, x, y):
         return self.portal_field.get((x, y + 1), UNREACHABLE)
 
 
-GUIDE = {}                 # the current cavern's Guide, for read_state
+GUIDE = {}                 # the current cavern's Guide lookup, for read_state
+
+# Switches (the Kong Beast caverns): cavern tiles of the "extra" kind whose
+# graphic flips when Willy throws them. Thrown is read from the game's sprite-
+# free background buffer at 0x6000: the bottom pixel row of the tile is
+# mirrored (0x60 -> 0x06). Their effects (a wall opening, a ledge vanishing)
+# change the layout, so they go into the cell and select the guidance graph.
+SWITCHES = {"cells": [], "thrown": []}
+BG_BUF = 0x6000
+
+
+def find_switches(c, layout, tiles):
+    attr, g7 = tiles[7 * 9], tiles[7 * 9 + 8]          # extra tile, bottom row
+    flipped = int(f"{g7:08b}"[::-1], 2)
+    cells = [divmod(i, 32) for i in range(512) if layout[i] == attr]
+    if not OPT["switches"] or flipped == g7 or not 1 <= len(cells) <= 4:
+        return [], []
+    return cells, [flipped] * len(cells)
+
+
+def switch_mask(c):
+    m = 0
+    for i, ((r, col), thrown) in enumerate(zip(SWITCHES["cells"], SWITCHES["thrown"])):
+        addr = BG_BUF + ((r & 0x18) << 8) + ((r & 7) << 5) + col + 7 * 256
+        if c.read_bytes(addr, 1)[0] == thrown:
+            m |= 1 << i
+    return m
 
 
 def dump_archive(c, archive, level, path):
@@ -376,13 +459,28 @@ def search_cavern(c, args, rng, t_limit, viewer=None):
         wait.append(0)
     full_mask = (1 << n) - 1
     pb = c.read_bytes(PORTAL, 2)
-    guide = Guide(c, items, n, divmod((pb[0] | pb[1] << 8) - 0x5C00, 32))
-    GUIDE["g"] = guide
+    portal_rc = divmod((pb[0] | pb[1] << 8) - 0x5C00, 32)
+    sw_cells, sw_thrown = find_switches(c, c.read_bytes(LAYOUT, 512),
+                                        c.read_bytes(CAVERN_BUF + TILE_DEFS, 8 * 9))
+    SWITCHES.update(cells=sw_cells, thrown=sw_thrown)
+    if sw_cells:
+        print(f"    switches at {sw_cells}", flush=True)
+    guides = {}
+
+    def guide_for(swm):
+        """Guidance for a switch state, built from the layout when that state
+        is first seen (walls opened, ledges gone)."""
+        if swm not in guides:
+            guides[swm] = Guide(c, items, n, portal_rc, sw_cells)
+        return guides[swm]
+    GUIDE["for"] = guide_for
+    guide = guide_for(0)
     root_layout = c.read_bytes(LAYOUT, 512)
     cell0, level0, _, lives0 = read_state(c, root_layout)
     c.cmd("SAVESTATE 1")
     archive = {cell0: dict(slot=1, traj=wait, chosen=0, seen=1, lives=lives0,
-                           d=guide.goal_dist(cell0[1], cell0[2], cell0[3], n))}
+                           d=guide.goal_dist(cell0[1], cell0[2], cell0[3], n,
+                                             cell0[4] if sw_cells else 0))}
     next_slot, free_slots = 2, []
     t0, it, steps_total, best_keys = time.time(), 0, 0, 0
     pb = c.read_bytes(PORTAL, 2)
@@ -393,7 +491,8 @@ def search_cavern(c, args, rng, t_limit, viewer=None):
     def goal_dist(cell):
         """Path distance to the next goal: the nearest missing item, or the
         portal once every item is held (it is shut until then)."""
-        return guide.goal_dist(cell[1], cell[2], cell[3], n)
+        swm = cell[4] if sw_cells else 0
+        return guide_for(swm).goal_dist(cell[1], cell[2], cell[3], n, swm)
 
     # Most promising cell so far: most keys, then nearest its next goal. The
     # watch window replays it when it improves (at most every WATCH_EVERY
@@ -576,18 +675,22 @@ def main():
                     help="cell choice: keys mask first (mask); mask first, then "
                          "cells nearer the next goal by path (path); or one "
                          "weighted choice favouring more keys (keys, the original)")
-    for name, what in (("barren", "down-weight keys masks that stopped producing cells"),
+    for name, what in (("wall-arcs", "guidance: jumps can't pass through walls"),
+                       ("switches", "switch state in cells and switch-aware guidance"),
+                       ("barren", "down-weight keys masks that stopped producing cells"),
                        ("sweep", "try a fixed set of last moves next to a goal"),
                        ("eugene", "Eugene's Lair timing cells and parked rule"),
                        ("tally-wait", "wait out the score tally at cavern start")):
-        ap.add_argument(f"--{name}", choices=["on", "off"], default="on", help=what)
+        ap.add_argument(f"--{name}", choices=["on", "off"],
+                        default="on" if OPT[name.replace("-", "_")] else "off", help=what)
     ap.add_argument("--frame-cells", choices=["on", "off", "near"], default="near",
                     help="Willy's frame and facing in all-keys cells: always, "
                          f"never, or within {NEAR_PORTAL} path moves of the portal")
     args = ap.parse_args()
     OPT.update(selection=args.selection, eugene=args.eugene == "on",
                frame_cells=args.frame_cells, tally_wait=args.tally_wait == "on",
-               sweep=args.sweep == "on", barren=args.barren == "on")
+               sweep=args.sweep == "on", barren=args.barren == "on",
+               switches=args.switches == "on", wall_arcs=args.wall_arcs == "on")
     rng = random.Random(args.seed)
 
     proc, c = launch(args.fuse, args.snapshot, args.sock, args.visual,
