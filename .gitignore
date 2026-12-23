@@ -4,3 +4,9 @@ tb_logs/
 episode_log*.jsonl
 *.zip
 .DS_Store
+# go_explore.py / bench.py output
+bench_*/
+*.log
+*.archive.json
+*.stall.json
+*.sock

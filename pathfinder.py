@@ -73,6 +73,9 @@ def build_movement_graph(
     solid_grid: np.ndarray,
     nasty_grid: np.ndarray,
     conveyor_grid: Optional[np.ndarray] = None,
+    jump_offsets: Optional[List[Tuple[int, int]]] = None,
+    conveyor_dir: int = -1,
+    walk_in_air: bool = True,
 ) -> Graph:
     """Build a directed adjacency list of reachable moves on the grid.
 
@@ -89,6 +92,11 @@ def build_movement_graph(
     graph : dict mapping each free cell to a list of reachable neighbour cells
     """
     graph: Graph = {}
+    offsets = _JUMP_OFFSETS if jump_offsets is None else jump_offsets
+    # conveyor_dir: -1 = belt carries Willy left (Central Cavern), +1 = right.
+    # Willy can't move against the belt, by walking or by jumping.
+    # walk_in_air=False: no walking from a cell without floor (Willy can't
+    # steer in mid-air; horizontal travel in the air comes from jump arcs).
 
     for y in range(GAME_H):
         for x in range(GAME_W):
@@ -103,7 +111,9 @@ def build_movement_graph(
             # On a conveyor surface the belt forces Willy left, so rightward
             # walk is omitted — the agent must ride the belt off to the left.
             for nx in (x - 1, x + 1):
-                if on_conv and nx > x:   # skip rightward walk on conveyor
+                if not walk_in_air and not on_ground:
+                    break
+                if on_conv and (nx - x) * conveyor_dir < 0:   # against the belt
                     continue
                 if _is_free(solid_grid, nasty_grid, nx, y):
                     neighbours.append((nx, y))
@@ -118,8 +128,8 @@ def build_movement_graph(
             # On a conveyor surface the belt forces Willy left, so only
             # leftward jump arcs (dx ≤ 0) are reachable.
             if on_ground:
-                for dx, dy in _JUMP_OFFSETS:
-                    if on_conv and dx > 0:   # belt prevents rightward jump arc
+                for dx, dy in offsets:
+                    if on_conv and dx * conveyor_dir < 0:   # no jump against the belt
                         continue
                     nx, ny = x + dx, y - dy  # dy > 0 → upward
                     if _is_free(solid_grid, nasty_grid, nx, ny):
