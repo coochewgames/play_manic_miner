@@ -3,20 +3,35 @@
 
 Needs the bridge's SAVESTATE / LOADSTATE / CLEARSTATES / STATEINFO commands.
 
-Cell = (cavern, willy_x, willy_y, keys_mask). (Adding a fingerprint of the
-layout buffer at 0x5E00, which changes when floors crumble, multiplied the
-cell count ~7x and stopped the Central Cavern being solved in 9 minutes, so
-it is left out.) For each cell the archive keeps
-the shortest action sequence found so far plus a save-state slot.
+Cell: (cavern, willy_x, willy_y, keys_mask), plus detail only where it
+decides the outcome:
+  - switch states, in caverns with switches (the Kong Beast caverns);
+  - Eugene's height (and direction, one key short near the last key) in
+    Eugene's Lair;
+  - Willy's animation frame and facing when all keys are held and he is near
+    the portal (exact take-offs such as Processing Plant's edge jump).
+A whole-layout fingerprint is left out: crumbling floors made the archive ~7x
+bigger. For each cell the archive keeps the shortest action sequence found so
+far plus a save-state slot.
 
-Each iteration: pick a cell (favouring rarely-chosen cells and more keys),
-restore it, take random "sticky" actions, and add any new or shorter-reached
-cells. Cells first reached in the last few steps before a death are dropped.
-When the cavern number changes, that state becomes the new root, the archive
-and save slots are cleared, and the search starts on the next cavern.
+Each iteration picks a keys mask (favouring rarely chosen masks, a mild bonus
+per key, masks that stopped producing cells down-weighted), then a cell in it
+(favouring rarely chosen cells nearer the next goal by path distance: the
+nearest missing item, the portal once all are held, or an unthrown switch when
+nothing else is reachable; see Guide, built from pathfinder.py's movement
+graph of the live cavern). It restores the cell and takes random "sticky"
+actions; next to a goal it first tries a fixed set of last moves (SWEEP).
+New or shorter-reached cells are added; cells first reached in the last few
+steps before a death are dropped. When the cavern number moves on by one, that
+state becomes the new root, the archive and save slots are cleared, and the
+search starts on the next cavern.
+
+The switches in OPT (and on the command line) turn each of these on or off,
+so bench.py can measure them; a change is kept only if it measures better.
 
 The complete route so far is written to --out after every cavern, and --resume
 replays it from the reset snapshot to carry on where a previous run stopped.
+--watch replays progress in a second, visible Fuse window.
 """
 import argparse, json, math, os, queue, random, subprocess, threading, time
 from collections import deque
@@ -30,7 +45,8 @@ FRAMES = 3
 # benchmarked as configurations of one file (see bench.py). Set from the
 # command line in main(); the defaults are the current behaviour.
 OPT = dict(selection="path", eugene=True, frame_cells="near", tally_wait=True,
-           sweep=True, barren=True, switches=True, wall_arcs=False)
+           sweep=True, barren=True, switches=True, wall_arcs=False, momentum=True,
+           edge_frames="needed")
 # switches (and, with them, walls blocking jump arcs) only act in caverns that
 # have switches: needed for Return of the Alien Kong Beast (2/3 solved vs 0/3),
 # no measured gain elsewhere, so other caverns keep their benchmarked guidance.
@@ -42,6 +58,10 @@ OPT = dict(selection="path", eugene=True, frame_cells="near", tally_wait=True,
 # a few doomed cells that soaked up a quarter of all choices).
 BARREN_TRIES, BARREN_WEIGHT = 100, 0.05
 SWEEP = [(pre, a, hold) for pre in (0, 1) for a in range(6) for hold in (1, 2, 4)]
+# Edge frames (frame and facing at a platform edge facing the drop) only where
+# a take-off needs the exact pixel: Solar Power Generator (D to B) went from
+# 0/3 in 2 hours to solved; caverns 0-5 went from 17/18 to 15/18 with it on.
+EDGE_CAVERNS = {18}
 NEAR_PORTAL = 6            # path moves from the portal for --frame-cells near
 WILLY_FRAME = 0x8069        # animation frame (x within the cell); 0x806A bit 0 = facing left
 WILLY_PTR, ITEMS, LEVEL, SCORE, LIVES = 0x806C, 0x8075, 0x8407, 0x8429, 0x8457
@@ -124,7 +144,9 @@ def launch(fuse_bin, snapshot, sock, visual=False, speed=100000, pace_ms=0):
 
 
 def read_state(c, root_layout):
-    a = c.read_bytes(WILLY_PTR, ITEMS - WILLY_PTR + 26)
+    a = c.read_bytes(WILLY_FRAME, ITEMS - WILLY_FRAME + 26)
+    frame, facing, airborne = a[0] & 3, a[1] & 1, a[2]
+    a = a[WILLY_PTR - WILLY_FRAME:]
     off = (a[0] | a[1] << 8) - 0x5C00
     x, y = off % 32, off // 32
     items = a[ITEMS - WILLY_PTR:]
@@ -143,15 +165,20 @@ def read_state(c, root_layout):
         swm = switch_mask(c)
         cell += (swm,)
     cell += extra_cell(c, level, mask, n_items, x, y, items)
-    if (mask == (1 << n_items) - 1
+    if ((mask == (1 << n_items) - 1
             and (OPT["frame_cells"] == "on"
                  or (OPT["frame_cells"] == "near" and "for" in GUIDE
-                     and GUIDE["for"](swm).portal_dist(x, y) <= NEAR_PORTAL))):
+                     and GUIDE["for"](swm).portal_dist(x, y) <= NEAR_PORTAL)))
+            or ((OPT["edge_frames"] == "on" or (OPT["edge_frames"] == "needed"
+                                                and level in EDGE_CAVERNS))
+                and not airborne and "for" in GUIDE
+                and (x, y, facing) in GUIDE["for"](swm).edges)):
         # All items held: the last move into the portal can need an exact
         # take-off (Processing Plant: a right jump from the platform edge on
         # Willy's last animation frame), so keep his frame and facing apart.
-        f = c.read_bytes(WILLY_FRAME, 2)
-        cell += (f[0] & 3, f[1] & 1)
+        # Likewise standing at a platform edge facing the drop: a jump can
+        # need the last pixel before it (Solar Power Generator, D to B).
+        cell += (frame, facing)
     score = int("".join(str(v & 15) for v in b[SCORE - LEVEL:SCORE - LEVEL + 6]))
     lives = b[LIVES - LEVEL]
     return cell, level, score, lives
@@ -282,6 +309,14 @@ class Guide:
             w[:, -1] = edge
             return w
         solid, firm = wide(solid, 255), wide(firm, 255)
+        # Platform edges: (x, y, facing) where Willy stands but one more
+        # column that way he wouldn't (facing: 1 = left, 0 = right).
+        def stands(x, y):
+            return (0 <= x < 32 and y + 2 < 16 and not solid[y, x]
+                    and not solid[y + 1, x] and solid[y + 2, x])
+        self.edges = {(x, y, f) for y in range(14) for x in range(32)
+                      for f, dx in ((1, -1), (0, 1))
+                      if stands(x, y) and not stands(x + dx, y)}
         nasty, conveyor = wide(nasty, 0), wide(conveyor, 0)
         belt = 1 if c.read_bytes(CONVEYOR_DIR, 1)[0] else -1     # 0 left, 1 right
         graph = build_movement_graph(solid, nasty, conveyor, JUMPS, belt, False)
@@ -301,10 +336,38 @@ class Guide:
         for (x, y), outs in graph.items() if OPT["wall_arcs"] or switches else ():
             graph[(x, y)] = [(x2, y2) for (x2, y2) in outs
                              if (y2 >= y and abs(x2 - x) <= 1) or clear(x, y, x2, y2)]
+        # Momentum on a belt: arriving on a belt from off it while moving against
+        # it, and holding that way, Willy keeps walking against it and can jump
+        # off that way (Solar Power Generator: onto K, on to L). Standing on a
+        # belt, or arriving with it, he can't turn against it. Such positions
+        # are ("mom", x, y) nodes.
+        if OPT["momentum"] and conveyor.any():
+            against = -belt
+            on_belt = lambda x, y: y + 1 < 16 and conveyor[y + 1, x] != 0
+            rev = build_movement_graph(solid, nasty, conveyor, JUMPS, against, False)
+            for (x, y), outs in list(graph.items()):
+                if on_belt(x, y):
+                    continue
+                for (x2, y2) in list(outs):
+                    if on_belt(x2, y2) and (x2 - x) * against > 0:
+                        outs.append(("mom", x2, y2))
+            for (x, y) in [k for k in graph if k[0] != "air" and on_belt(*k)]:
+                node, nxt = ("mom", x, y), []
+                for (x2, y2) in rev.get((x, y), []):
+                    if (x2 - x) * against > 0 or (x2 == x and y2 < y):
+                        if y2 == y and abs(x2 - x) == 1 and on_belt(x2, y2):
+                            nxt.append(("mom", x2, y2))      # keep walking against
+                        else:
+                            nxt.append((x2, y2))              # step off, or jump
+                nxt.append((x, y))                            # stop: belt takes over
+                graph[node] = nxt
         # The top of a jump, TOUCH_RISE rows up: a mid-air node ("air", x, y)
         # that touches what is there and can only fall, never stand.
         free = (solid == 0) & (nasty == 0)
-        for (x, y) in list(graph):
+        for key in list(graph):
+            if len(key) != 2:
+                continue                                  # belt-momentum nodes
+            x, y = key
             if y + 1 < 16 and not solid[y + 1, x]:
                 continue                                  # jumps start from floor
             on_belt = y + 1 < 16 and conveyor[y + 1, x]
@@ -342,7 +405,8 @@ class Guide:
         """Multi-source BFS backwards from the targets: steps to reach one.
         A target is reached standing or at the top of a jump ("air" node)."""
         dist = {t: 0 for t in targets if t in self.graph}
-        dist.update({("air",) + t: 0 for t in targets if ("air",) + t in self.graph})
+        dist.update({(k,) + t: 0 for t in targets for k in ("air", "mom")
+                     if (k,) + t in self.graph})
         q = deque(dist)
         while q:
             cur = q.popleft()
@@ -675,7 +739,8 @@ def main():
                     help="cell choice: keys mask first (mask); mask first, then "
                          "cells nearer the next goal by path (path); or one "
                          "weighted choice favouring more keys (keys, the original)")
-    for name, what in (("wall-arcs", "guidance: jumps can't pass through walls"),
+    for name, what in (("momentum", "guidance: Willy keeps moving against a belt he lands on that way"),
+                       ("wall-arcs", "guidance: jumps can't pass through walls"),
                        ("switches", "switch state in cells and switch-aware guidance"),
                        ("barren", "down-weight keys masks that stopped producing cells"),
                        ("sweep", "try a fixed set of last moves next to a goal"),
@@ -683,6 +748,9 @@ def main():
                        ("tally-wait", "wait out the score tally at cavern start")):
         ap.add_argument(f"--{name}", choices=["on", "off"],
                         default="on" if OPT[name.replace("-", "_")] else "off", help=what)
+    ap.add_argument("--edge-frames", choices=["on", "off", "needed"], default="needed",
+                    help="frame and facing in cells at a platform edge facing the "
+                         f"drop: always, never, or only in caverns {sorted(EDGE_CAVERNS)}")
     ap.add_argument("--frame-cells", choices=["on", "off", "near"], default="near",
                     help="Willy's frame and facing in all-keys cells: always, "
                          f"never, or within {NEAR_PORTAL} path moves of the portal")
@@ -690,7 +758,8 @@ def main():
     OPT.update(selection=args.selection, eugene=args.eugene == "on",
                frame_cells=args.frame_cells, tally_wait=args.tally_wait == "on",
                sweep=args.sweep == "on", barren=args.barren == "on",
-               switches=args.switches == "on", wall_arcs=args.wall_arcs == "on")
+               switches=args.switches == "on", wall_arcs=args.wall_arcs == "on",
+               momentum=args.momentum == "on", edge_frames=args.edge_frames)
     rng = random.Random(args.seed)
 
     proc, c = launch(args.fuse, args.snapshot, args.sock, args.visual,

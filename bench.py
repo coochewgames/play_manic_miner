@@ -26,6 +26,9 @@ CONFIGS = {
     "barren": "--selection path --eugene on --frame-cells near --tally-wait on --sweep on --barren on --switches off --wall-arcs off",
     "switches": "--selection path --eugene on --frame-cells near --tally-wait on --sweep on --barren on --switches on --wall-arcs on",
     "default": "",
+    "no_momentum": "--momentum off",
+    "no_edges": "--edge-frames off",
+    "edges_everywhere": "--edge-frames on",
 }
 
 
