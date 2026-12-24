@@ -46,7 +46,7 @@ FRAMES = 3
 # command line in main(); the defaults are the current behaviour.
 OPT = dict(selection="path", eugene=True, frame_cells="near", tally_wait=True,
            sweep=True, barren=True, switches=True, wall_arcs=False, momentum=True,
-           edge_frames="needed")
+           edge_frames="needed", death_window="airborne")
 # switches (and, with them, walls blocking jump arcs) only act in caverns that
 # have switches: needed for Return of the Alien Kong Beast (2/3 solved vs 0/3),
 # no measured gain elsewhere, so other caverns keep their benchmarked guidance.
@@ -68,6 +68,16 @@ WILLY_PTR, ITEMS, LEVEL, SCORE, LIVES = 0x806C, 0x8075, 0x8407, 0x8429, 0x8457
 LAYOUT = 0x5E00
 WATCH_EVERY = 20           # seconds between "most promising" watch replays
 DEATH_WINDOW = 40          # steps before a death whose new cells are discarded
+# --death-window airborne (default): on a death by losing a life, discard only
+# cells first reached since Willy last stood on something (the jump or fall
+# that killed him). The fixed 40-step window also threw away safe progress next
+# to a hazard: Central Cavern's wall top under a poisonous plant, where most
+# explorations jump into it a few steps after walking on (search stuck there
+# for minutes). Other dead ends (Eugene parked, emulator stall) keep 40 steps.
+# Walking into a guardian, the last steps before it may be doomed too (it is
+# moving towards Willy), so at least GROUNDED_WINDOW steps are discarded.
+GROUNDED_WINDOW = 8
+STATE = {}                 # read_state's last airborne byte
 # Per-cavern dead ends that the cell can't see, treated like a death so those
 # states never enter the archive. Eugene's Lair: once every item is taken,
 # Eugene (pixel height at 0x80DC, 1 px per game tick) descends and parks at
@@ -146,6 +156,7 @@ def launch(fuse_bin, snapshot, sock, visual=False, speed=100000, pace_ms=0):
 def read_state(c, root_layout):
     a = c.read_bytes(WILLY_FRAME, ITEMS - WILLY_FRAME + 26)
     frame, facing, airborne = a[0] & 3, a[1] & 1, a[2]
+    STATE["airborne"] = airborne
     a = a[WILLY_PTR - WILLY_FRAME:]
     off = (a[0] | a[1] << 8) - 0x5C00
     x, y = off % 32, off // 32
@@ -230,12 +241,24 @@ class Viewer:
     def _check(self, kind, expect):
         """Warn if the replay did not end where the search said it would; the
         window then shows something other than the search found."""
-        cell, level, _, _ = read_state(self.c, b"")
-        ok = cell == expect if kind == "best" else level == expect
-        if not ok:
+        # Read directly, not with read_state: that runs on the search's
+        # thread state (guides, switches, the airborne flag for the death
+        # window) and could build a guide over the search's socket.
+        a = self.c.read_bytes(WILLY_PTR, ITEMS - WILLY_PTR + 26)
+        off = (a[0] | a[1] << 8) - 0x5C00
+        items = a[ITEMS - WILLY_PTR:]
+        mask = 0
+        for i in range(5):
+            if items[i * 5] == 0xFF:
+                break
+            if items[i * 5] == 0:
+                mask |= 1 << i
+        level = self.c.read_bytes(LEVEL, 1)[0]
+        got = (level, off % 32, off // 32, mask) if kind == "best" else level
+        want = tuple(expect[:4]) if kind == "best" else expect
+        if got != want:
             print(f"    watch window diverged on a '{kind}' replay: "
-                  f"got {cell if kind == 'best' else level}, expected {expect}",
-                  flush=True)
+                  f"got {got}, expected {want}", flush=True)
 
     def _run(self):
         while True:
@@ -502,7 +525,7 @@ def dump_archive(c, archive, level, path):
     print(f"    archive written to {path}", flush=True)
 
 
-def search_cavern(c, args, rng, t_limit, viewer=None):
+def search_cavern(c, args, t_limit, viewer=None):
     """Search from the current emulator state until the cavern changes.
     Returns (actions, stats) on success or (None, stats) on timeout."""
     c.cmd("CLEARSTATES")
@@ -541,6 +564,11 @@ def search_cavern(c, args, rng, t_limit, viewer=None):
     guide = guide_for(0)
     root_layout = c.read_bytes(LAYOUT, 512)
     cell0, level0, _, lives0 = read_state(c, root_layout)
+    # Random streams per cavern, and separate for choosing cells and for
+    # exploring from them: a cavern's search then doesn't depend on how many
+    # draws the caverns before it used, so a full run matches the benchmark.
+    sel_rng = random.Random(f"select:{args.seed}:{level0}")
+    rng = random.Random(f"explore:{args.seed}:{level0}")
     c.cmd("SAVESTATE 1")
     archive = {cell0: dict(slot=1, traj=wait, chosen=0, seen=1, lives=lives0,
                            d=guide.goal_dist(cell0[1], cell0[2], cell0[3], n,
@@ -565,7 +593,9 @@ def search_cavern(c, args, rng, t_limit, viewer=None):
 
     mask_chosen = {}
     mask_idle = {}             # choices of each mask since it last produced a cell
-    while time.time() - t0 < t_limit:
+    keys_it = None              # iteration at which all keys were first held
+    while (time.time() - t0 < t_limit
+           and not (args.cavern_iterations and it >= args.cavern_iterations)):
         it += 1
         # Two-level choice: first a keys mask, then a cell holding it. Masks
         # are favoured when rarely chosen, with only a mild bonus per key, so
@@ -586,7 +616,7 @@ def search_cavern(c, args, rng, t_limit, viewer=None):
                   * (BARREN_WEIGHT if OPT["barren"]
                      and mask_idle.get(m, 0) >= BARREN_TRIES else 1)
                   for m in masks]
-            m = rng.choices(masks, mw)[0]
+            m = sel_rng.choices(masks, mw)[0]
             mask_chosen[m] = mask_chosen.get(m, 0) + 1
             cells = groups[m]
             weights = []
@@ -600,7 +630,7 @@ def search_cavern(c, args, rng, t_limit, viewer=None):
                 if OPT["sweep"] and e["d"] <= 1 and e.get("sw", 0) < len(SWEEP):
                     w *= 4                 # finish sweeping the last move first
                 weights.append(w)
-        k0 = rng.choices(cells, weights)[0]
+        k0 = sel_rng.choices(cells, weights)[0]
         e0 = archive[k0]
         mask_idle[k0[3]] = mask_idle.get(k0[3], 0) + 1
         e0["chosen"] += 1
@@ -609,6 +639,8 @@ def search_cavern(c, args, rng, t_limit, viewer=None):
         pending = []
         a = rng.randrange(len(ACTIONS))
         died = False
+        ground = -1                # last step Willy stood on something
+        window = DEATH_WINDOW
         plan = []
         if OPT["sweep"] and e0["d"] <= 1 and e0.get("sw", 0) < len(SWEEP):
             e0["sw"] = e0.get("sw", 0) + 1
@@ -644,13 +676,19 @@ def search_cavern(c, args, rng, t_limit, viewer=None):
                 # not lower the lives byte: the game shows Game Over and goes
                 # back to the title screen with the cavern reset to 0.
                 if level == level0 + 1:
-                    return traj, dict(seconds=time.time() - t0, iterations=it,
+                    return traj, dict(seconds=time.time() - t0, iterations=it, keys_it=keys_it,
                                       steps=steps_total, cells=len(archive))
                 died = True
                 break
             if lives < lives_prev or dead_end(c, level, cell[3], full_mask):
                 died = True
+                if lives < lives_prev and OPT["death_window"] == "airborne":
+                    # (checked before this step's state: by the time the
+                    # lives byte drops Willy has respawned, standing)
+                    window = max(s - ground, GROUNDED_WINDOW)
                 break
+            if STATE["airborne"] == 0:
+                ground = s
             lives_prev = lives             # extra lives are fine
             if cell in archive:
                 archive[cell]["seen"] += 1
@@ -664,7 +702,7 @@ def search_cavern(c, args, rng, t_limit, viewer=None):
                 slot, next_slot = next_slot, next_slot + 1
             c.cmd(f"SAVESTATE {slot}")
             pending.append((s, cell, list(traj), slot, lives))
-        cutoff = s - DEATH_WINDOW if died else args.explore_steps
+        cutoff = s - window if died else args.explore_steps
         for (si, cell, tr, slot, lv) in pending:
             if si > cutoff:
                 free_slots.append(slot)
@@ -682,6 +720,8 @@ def search_cavern(c, args, rng, t_limit, viewer=None):
                     near = (nk, dist, cell, tr)
                 if nk > best_keys:
                     best_keys = nk
+                    if nk == n and keys_it is None:
+                        keys_it = it
                     if viewer:
                         viewer.show_best(tr, cell)
                         shown_near, last_show = (nk, dist), time.time()
@@ -706,7 +746,7 @@ def search_cavern(c, args, rng, t_limit, viewer=None):
                   f"best_keys {best_keys} saves {info[1]} "
                   f"({int(info[2])/2**20:.0f} MB)", flush=True)
     dump_archive(c, archive, level0, f"{args.out}.cavern{level0}.archive.json")
-    return None, dict(seconds=time.time() - t0, iterations=it, steps=steps_total,
+    return None, dict(seconds=time.time() - t0, iterations=it, keys_it=keys_it, steps=steps_total,
                       cells=len(archive), best_keys=best_keys)
 
 
@@ -716,6 +756,9 @@ def main():
     ap.add_argument("--snapshot", default="/home/claude/play_manic_miner/manicminer.szx")
     ap.add_argument("--sock", default="/tmp/fuse-ml.sock")
     ap.add_argument("--caverns", type=int, default=20, help="stop after this many")
+    ap.add_argument("--cavern-iterations", type=int, default=0,
+                    help="give up on a cavern after this many iterations (0 = no "
+                         "limit); unlike minutes, unaffected by how busy the machine is")
     ap.add_argument("--cavern-minutes", type=float, default=30,
                     help="give up on a cavern after this long")
     ap.add_argument("--total-minutes", type=float, default=0,
@@ -751,6 +794,9 @@ def main():
     ap.add_argument("--edge-frames", choices=["on", "off", "needed"], default="needed",
                     help="frame and facing in cells at a platform edge facing the "
                          f"drop: always, never, or only in caverns {sorted(EDGE_CAVERNS)}")
+    ap.add_argument("--death-window", choices=["airborne", "steps"], default="airborne",
+                    help="on a death, discard new cells from the fatal jump or fall "
+                         f"(airborne) or from the last {DEATH_WINDOW} steps (steps)")
     ap.add_argument("--frame-cells", choices=["on", "off", "near"], default="near",
                     help="Willy's frame and facing in all-keys cells: always, "
                          f"never, or within {NEAR_PORTAL} path moves of the portal")
@@ -759,8 +805,7 @@ def main():
                frame_cells=args.frame_cells, tally_wait=args.tally_wait == "on",
                sweep=args.sweep == "on", barren=args.barren == "on",
                switches=args.switches == "on", wall_arcs=args.wall_arcs == "on",
-               momentum=args.momentum == "on", edge_frames=args.edge_frames)
-    rng = random.Random(args.seed)
+               momentum=args.momentum == "on", edge_frames=args.edge_frames, death_window=args.death_window)
 
     proc, c = launch(args.fuse, args.snapshot, args.sock, args.visual,
                      args.speed, args.pace_ms)
@@ -790,13 +835,15 @@ def main():
                 break
         name = CAVERNS[level] if level < len(CAVERNS) else f"cavern {level}"
         print(f"cavern {level} ({name}): score {score}, lives {lives}", flush=True)
-        traj, stats = search_cavern(c, args, rng, left, viewer)
+        traj, stats = search_cavern(c, args, left, viewer)
         if traj is None:
-            print(f"  not solved in {stats['seconds']:.0f}s "
-                  f"(best keys {stats['best_keys']}, cells {stats['cells']})", flush=True)
+            print(f"  not solved in {stats['seconds']:.0f}s, {stats['iterations']} iterations "
+                  f"(best keys {stats['best_keys']}, cells {stats['cells']}; "
+                  f"all keys at iteration {stats['keys_it']})", flush=True)
             break
         print(f"  solved in {stats['seconds']:.0f}s, {stats['iterations']} iterations; "
-              f"route {len(traj)} actions ({len(traj)*FRAMES/50:.0f}s game time)", flush=True)
+              f"route {len(traj)} actions ({len(traj)*FRAMES/50:.0f}s game time); "
+              f"all keys at iteration {stats['keys_it']}", flush=True)
         # Leave the emulator at the end of this cavern's route for the next search.
         c.cmd("LOADSTATE 0")
         for a in traj:
