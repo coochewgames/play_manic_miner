@@ -46,7 +46,7 @@ FRAMES = 3
 # command line in main(); the defaults are the current behaviour.
 OPT = dict(selection="path", eugene=True, frame_cells="near", tally_wait=True,
            sweep=True, barren=True, switches=True, wall_arcs=False, momentum=True,
-           edge_frames="needed", death_window="airborne")
+           edge_frames="needed", death_window="airborne", exploit=True)
 # switches (and, with them, walls blocking jump arcs) only act in caverns that
 # have switches: needed for Return of the Alien Kong Beast (2/3 solved vs 0/3),
 # no measured gain elsewhere, so other caverns keep their benchmarked guidance.
@@ -57,6 +57,10 @@ OPT = dict(selection="path", eugene=True, frame_cells="near", tally_wait=True,
 # a new cell is down-weighted (e.g. Eugene's Lair: all keys taken too late,
 # a few doomed cells that soaked up a quarter of all choices).
 BARREN_TRIES, BARREN_WEIGHT = 100, 0.05
+# Once all keys are held, a share EXPLOIT_P of choices goes straight to the
+# all-keys cells within EXPLOIT_SLACK path moves of the nearest one to the
+# portal, least-chosen first, instead of the usual draw over all masks.
+EXPLOIT_P, EXPLOIT_SLACK = 0.25, 2
 SWEEP = [(pre, a, hold) for pre in (0, 1) for a in range(6) for hold in (1, 2, 4)]
 # Edge frames (frame and facing at a platform edge facing the drop) only where
 # a take-off needs the exact pixel: Solar Power Generator (D to B) went from
@@ -607,6 +611,12 @@ def search_cavern(c, args, t_limit, viewer=None):
             weights = [(1 / math.sqrt(1 + archive[k]["chosen"])
                         + 0.5 / math.sqrt(1 + archive[k]["seen"]))
                        * (1 + bin(k[3]).count("1")) ** 2 for k in cells]
+        elif (OPT["exploit"] and keys_it is not None
+              and sel_rng.random() < EXPLOIT_P):
+            cells = [k for k in archive if k[3] == full_mask]
+            dmin = min(archive[k]["d"] for k in cells)
+            cells = [k for k in cells if archive[k]["d"] <= dmin + EXPLOIT_SLACK]
+            weights = [1 / (1 + archive[k]["chosen"]) for k in cells]
         else:
             groups = {}
             for k in archive:
@@ -786,6 +796,7 @@ def main():
                        ("wall-arcs", "guidance: jumps can't pass through walls"),
                        ("switches", "switch state in cells and switch-aware guidance"),
                        ("barren", "down-weight keys masks that stopped producing cells"),
+                       ("exploit", "once all keys are held, often choose the cells nearest the portal"),
                        ("sweep", "try a fixed set of last moves next to a goal"),
                        ("eugene", "Eugene's Lair timing cells and parked rule"),
                        ("tally-wait", "wait out the score tally at cavern start")):
@@ -805,7 +816,8 @@ def main():
                frame_cells=args.frame_cells, tally_wait=args.tally_wait == "on",
                sweep=args.sweep == "on", barren=args.barren == "on",
                switches=args.switches == "on", wall_arcs=args.wall_arcs == "on",
-               momentum=args.momentum == "on", edge_frames=args.edge_frames, death_window=args.death_window)
+               momentum=args.momentum == "on", edge_frames=args.edge_frames, death_window=args.death_window,
+               exploit=args.exploit == "on")
 
     proc, c = launch(args.fuse, args.snapshot, args.sock, args.visual,
                      args.speed, args.pace_ms)

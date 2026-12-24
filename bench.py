@@ -38,6 +38,7 @@ CONFIGS = {
     "no_edges": "--edge-frames off",
     "edges_everywhere": "--edge-frames on",
     "death_steps": "--death-window steps",
+    "no_exploit": "--exploit off",
 }
 
 
