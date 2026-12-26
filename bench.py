@@ -39,6 +39,10 @@ CONFIGS = {
     "edges_everywhere": "--edge-frames on",
     "death_steps": "--death-window steps",
     "no_exploit": "--exploit off",
+    "no_extra_floor": "--extra-floor off",
+    "no_landing": "--landing off",
+    "committed": "--landing off --extra-floor off",
+    "committed_no_exploit": "--landing off --extra-floor off --exploit off",
 }
 
 
@@ -67,7 +71,8 @@ def run_job(job, args):
            "--caverns", str(cav + 1), "--cavern-iterations", str(cap),
            "--cavern-minutes", str(args.minutes),
            "--seed", str(seed), "--out", route,
-           "--sock", os.path.join(args.out_dir, tag + ".sock")] + CONFIGS[name].split()
+           "--sock", os.path.join(args.out_dir, tag + ".sock")] + CONFIGS[name].split() \
+        + (["--start-actions", args.start_actions] if args.start_actions else [])
     t = time.time()
     with open(log, "w") as f:
         subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=HERE)
@@ -102,6 +107,9 @@ def main():
     ap.add_argument("--out-dir", default=os.path.join(HERE, "bench_out"))
     ap.add_argument("--fuse", default="/Users/roddy/Dev/fuse/fuse/fuse")
     ap.add_argument("--snapshot", default=os.path.join(HERE, "manicminer.szx"))
+    ap.add_argument("--start-actions", default="",
+                    help="start each search part-way into the cavern (go_explore.py "
+                         "--start-actions), e.g. with all keys held")
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
     caps = {int(k): int(v) for k, v in (c.split(":") for c in args.cap)}

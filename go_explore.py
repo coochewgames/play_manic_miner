@@ -46,7 +46,12 @@ FRAMES = 3
 # command line in main(); the defaults are the current behaviour.
 OPT = dict(selection="path", eugene=True, frame_cells="near", tally_wait=True,
            sweep=True, barren=True, switches=True, wall_arcs=False, momentum=True,
-           edge_frames="needed", death_window="airborne", exploit=True)
+           edge_frames="needed", death_window="airborne", exploit=True,
+           extra_floor=True, landing=True)
+# extra_floor and landing: needed for Attack of the Mutant Telephones. From
+# all-keys starts (starts/c10_*.json, 20 seeds each) 20/20 and 18/20 solved
+# with both, 14/20 and 13/20 without extra_floor, 10/20 and 17/20 without
+# landing (each ~1.8x the iterations); no measured change in caverns 0, 2, 4, 5.
 # switches (and, with them, walls blocking jump arcs) only act in caverns that
 # have switches: needed for Return of the Alien Kong Beast (2/3 solved vs 0/3),
 # no measured gain elsewhere, so other caverns keep their benchmarked guidance.
@@ -67,6 +72,7 @@ SWEEP = [(pre, a, hold) for pre in (0, 1) for a in range(6) for hold in (1, 2, 4
 # 0/3 in 2 hours to solved; caverns 0-5 went from 17/18 to 15/18 with it on.
 EDGE_CAVERNS = {18}
 NEAR_PORTAL = 6            # path moves from the portal for --frame-cells near
+WILLY_Y = 0x8068            # Willy's pixel height x 2
 WILLY_FRAME = 0x8069        # animation frame (x within the cell); 0x806A bit 0 = facing left
 WILLY_PTR, ITEMS, LEVEL, SCORE, LIVES = 0x806C, 0x8075, 0x8407, 0x8429, 0x8457
 LAYOUT = 0x5E00
@@ -158,10 +164,12 @@ def launch(fuse_bin, snapshot, sock, visual=False, speed=100000, pace_ms=0):
 
 
 def read_state(c, root_layout):
-    a = c.read_bytes(WILLY_FRAME, ITEMS - WILLY_FRAME + 26)
-    frame, facing, airborne = a[0] & 3, a[1] & 1, a[2]
+    a = c.read_bytes(WILLY_Y, ITEMS - WILLY_Y + 26)
+    frame, facing, airborne = a[1] & 3, a[2] & 1, a[3]
     STATE["airborne"] = airborne
-    a = a[WILLY_PTR - WILLY_FRAME:]
+    # Pixel height x 2: Willy can only stand where it is a multiple of 16.
+    STATE["between_rows"] = a[0] % 16 != 0
+    a = a[WILLY_PTR - WILLY_Y:]
     off = (a[0] | a[1] << 8) - 0x5C00
     x, y = off % 32, off // 32
     items = a[ITEMS - WILLY_PTR:]
@@ -321,12 +329,20 @@ class Guide:
         layout = np.frombuffer(c.read_bytes(LAYOUT, 512), dtype=np.uint8).reshape(16, 32)
         tiles = c.read_bytes(CAVERN_BUF + TILE_DEFS, 8 * 9)
         attr = [tiles[i * 9] for i in range(8)]
-        solid = np.isin(layout, [attr[i] for i in (1, 2, 3, 4)]).astype(np.uint8) * 255
+        # The game holds Willy up on any tile but the background, so the cavern's
+        # spare "extra" tile is floor too (Attack of the Mutant Telephones: the
+        # top walkway back to the portal ledge), unless it is a Kong Beast
+        # switch or drawn as background.
+        floor = [attr[i] for i in (1, 2, 3, 4)]
+        if OPT["extra_floor"] and not switches and attr[7] != attr[0]:
+            floor.append(attr[7])
+        solid = np.isin(layout, floor).astype(np.uint8) * 255
         nasty = np.isin(layout, [attr[i] for i in (5, 6)]).astype(np.uint8) * 255
         conveyor = (layout == attr[4]).astype(np.uint8) * 255
         # Crumbling floor holds Willy (stand, jump) but gives way under him
         # (fall through it): join the graphs with it solid and with it open.
-        firm = np.isin(layout, [attr[i] for i in (1, 3, 4)]).astype(np.uint8) * 255
+        firm = np.isin(layout, [attr[i] for i in (1, 3, 4)]
+                       + floor[4:]).astype(np.uint8) * 255
         # Willy is two columns wide: as the cell for his left column, a place is
         # blocked if either column is, and he stands if either has floor below.
         # (One column wide, he seemed to drop past ledges that hold him up.)
@@ -341,6 +357,7 @@ class Guide:
         def stands(x, y):
             return (0 <= x < 32 and y + 2 < 16 and not solid[y, x]
                     and not solid[y + 1, x] and solid[y + 2, x])
+        self.stands = stands
         self.edges = {(x, y, f) for y in range(14) for x in range(32)
                       for f, dx in ((1, -1), (0, 1))
                       if stands(x, y) and not stands(x + dx, y)}
@@ -457,6 +474,12 @@ class Guide:
                 d = min(UNREACHABLE - 1, SWITCH_RANK + min(sw))
         return d
 
+    def landing(self, x, y):
+        """Where Willy would come to rest dropping straight down from (x, y)."""
+        while y < 14 and not self.stands(x, y):
+            y += 1
+        return y
+
     def portal_dist(self, x, y):
         return self.portal_field.get((x, y + 1), UNREACHABLE)
 
@@ -543,7 +566,7 @@ def search_cavern(c, args, t_limit, viewer=None):
     while True:
         items = c.read_bytes(ITEMS, 26)
         n = next(i for i in range(6) if i == 5 or items[i * 5] == 0xFF)
-        if (not OPT["tally_wait"] or len(wait) >= 300
+        if (not OPT["tally_wait"] or args.start_actions or len(wait) >= 300
                 or any(items[i * 5] for i in range(n))):
             break
         c.step_attrs(ACTIONS[0], FRAMES)
@@ -584,11 +607,22 @@ def search_cavern(c, args, t_limit, viewer=None):
     item_pos = [divmod((items[i * 5 + 1] | items[i * 5 + 2] << 8) - 0x5C00, 32)
                 for i in range(n)]
 
-    def goal_dist(cell):
+    def goal_dist(cell, air=False, between=False):
         """Path distance to the next goal: the nearest missing item, or the
-        portal once every item is held (it is shut until then)."""
+        portal once every item is held (it is shut until then). A jump can't be
+        steered, so a cell saved in mid-air is scored from where Willy would
+        land dropping straight down: scored as if he stood there, a jump from
+        below that passes a ledge it can't land on looked a move from the
+        goal (Attack of the Mutant Telephones, under the portal ledge). A jump
+        that does land saves its landing cell with its own distance. Between
+        two rows Willy is lower than his cell's row says, so the drop starts a
+        row down (a jump from below passing a ledge it is too low to land on)."""
         swm = cell[4] if sw_cells else 0
-        return guide_for(swm).goal_dist(cell[1], cell[2], cell[3], n, swm)
+        g = guide_for(swm)
+        y = cell[2]
+        if air and OPT["landing"]:
+            y = g.landing(cell[1], y + 1 if between else y)
+        return g.goal_dist(cell[1], y, cell[3], n, swm)
 
     # Most promising cell so far: most keys, then nearest its next goal. The
     # watch window replays it when it improves (at most every WATCH_EVERY
@@ -711,21 +745,23 @@ def search_cavern(c, args, t_limit, viewer=None):
             else:
                 slot, next_slot = next_slot, next_slot + 1
             c.cmd(f"SAVESTATE {slot}")
-            pending.append((s, cell, list(traj), slot, lives))
+            pending.append((s, cell, list(traj), slot, lives,
+                            (STATE["airborne"] != 0, STATE["between_rows"])))
         cutoff = s - window if died else args.explore_steps
-        for (si, cell, tr, slot, lv) in pending:
+        for (si, cell, tr, slot, lv, air) in pending:
             if si > cutoff:
                 free_slots.append(slot)
                 continue
             if cell in archive:
                 free_slots.append(archive[cell]["slot"])
-                archive[cell].update(traj=tr, slot=slot, lives=lv)
+                archive[cell].update(traj=tr, slot=slot, lives=lv,
+                                     d=goal_dist(cell, *air))
             else:
                 mask_idle[k0[3]] = 0       # the starting mask is still productive
                 archive[cell] = dict(slot=slot, traj=tr, chosen=0, seen=1, lives=lv,
-                                     d=goal_dist(cell))
+                                     d=goal_dist(cell, *air))
                 nk = bin(cell[3]).count("1")
-                dist = goal_dist(cell)
+                dist = archive[cell]["d"]
                 if near is None or (nk, -dist) > (near[0], -near[1]):
                     near = (nk, dist, cell, tr)
                 if nk > best_keys:
@@ -773,6 +809,9 @@ def main():
                     help="give up on a cavern after this long")
     ap.add_argument("--total-minutes", type=float, default=0,
                     help="stop the whole run after this long (0 = no limit)")
+    ap.add_argument("--start-actions", default="",
+                    help="JSON list of actions to play after --resume before searching "
+                         "(start part-way into a cavern, for benchmarking)")
     ap.add_argument("--explore-steps", type=int, default=60)
     ap.add_argument("--repeat-p", type=float, default=0.8)
     ap.add_argument("--seed", type=int, default=2)
@@ -796,6 +835,8 @@ def main():
                        ("wall-arcs", "guidance: jumps can't pass through walls"),
                        ("switches", "switch state in cells and switch-aware guidance"),
                        ("barren", "down-weight keys masks that stopped producing cells"),
+                       ("extra-floor", "guidance: Willy can stand on the cavern's extra tile"),
+                       ("landing", "guidance: score a mid-jump cell from where Willy would land"),
                        ("exploit", "once all keys are held, often choose the cells nearest the portal"),
                        ("sweep", "try a fixed set of last moves next to a goal"),
                        ("eugene", "Eugene's Lair timing cells and parked rule"),
@@ -817,7 +858,8 @@ def main():
                sweep=args.sweep == "on", barren=args.barren == "on",
                switches=args.switches == "on", wall_arcs=args.wall_arcs == "on",
                momentum=args.momentum == "on", edge_frames=args.edge_frames, death_window=args.death_window,
-               exploit=args.exploit == "on")
+               exploit=args.exploit == "on", extra_floor=args.extra_floor == "on",
+               landing=args.landing == "on")
 
     proc, c = launch(args.fuse, args.snapshot, args.sock, args.visual,
                      args.speed, args.pace_ms)
@@ -830,6 +872,16 @@ def main():
             for a in seg["actions"]:
                 c.step_attrs(a, FRAMES)
         print(f"resumed after {len(done['caverns'])} cavern(s)", flush=True)
+
+    prefix = []
+    if args.start_actions:
+        # Benchmarking one phase of a cavern: start the search part-way in,
+        # e.g. with all keys held. The prefix is kept in the saved route so the
+        # route still verifies from reset.
+        prefix = json.load(open(args.start_actions))
+        for a in prefix:
+            c.step_attrs(a, FRAMES)
+        print(f"started {len(prefix)} steps into the cavern", flush=True)
 
     viewer = Viewer(args) if args.watch else None
     if viewer and done["caverns"]:
@@ -863,9 +915,10 @@ def main():
         if viewer:
             viewer.cavern_done(traj, level + 1)
         done["caverns"].append(dict(cavern=level, name=name,
-                                    actions=[ACTIONS[a] for a in traj],
+                                    actions=prefix + [ACTIONS[a] for a in traj],
                                     search_seconds=round(stats["seconds"])))
         json.dump(done, open(args.out, "w"))
+        prefix = []
 
     # Verify the whole route from a clean reset, with no save states involved.
     if done["caverns"]:
